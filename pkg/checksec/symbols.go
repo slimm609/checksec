@@ -59,6 +59,19 @@ func scanDynamicEntries(data []byte, class elf.Class, bo binary.ByteOrder, tag e
 	return 0, false
 }
 
+// vaddrToOffset translates a virtual address, as stored in the dynamic section,
+// to its offset in the file using the PT_LOAD segment that contains it. The two
+// are the same only when that segment is mapped at its own file offset, which is
+// usually true for PIEs and shared libraries but not for non-PIE executables.
+func vaddrToOffset(file *elf.File, vaddr uint64) (uint64, bool) {
+	for _, prog := range file.Progs {
+		if prog.Type == elf.PT_LOAD && vaddr >= prog.Vaddr && vaddr-prog.Vaddr < prog.Filesz {
+			return vaddr - prog.Vaddr + prog.Off, true
+		}
+	}
+	return 0, false
+}
+
 func FunctionsFromSymbolTable(file *os.File) ([]elf.Symbol, error) {
 	// Iterate over the dynamic section to handle stripped binaries with no sections
 	var functions []elf.Symbol
@@ -88,6 +101,12 @@ func FunctionsFromSymbolTable(file *os.File) ([]elf.Symbol, error) {
 	}
 	if len(symTabOffset) == 0 || len(strTabOffset) == 0 || len(strTabSize) == 0 {
 		return functions, err
+	}
+	// DT_SYMTAB and DT_STRTAB hold virtual addresses, not file offsets.
+	for _, v := range [][]uint64{symTabOffset, strTabOffset} {
+		if off, ok := vaddrToOffset(f, v[0]); ok {
+			v[0] = off
+		}
 	}
 	if symTabOffset[0] >= fileSize || strTabOffset[0] >= fileSize {
 		return functions, fmt.Errorf("invalid dynamic offsets: symtab=%d strtab=%d fileSize=%d", symTabOffset[0], strTabOffset[0], fileSize)
