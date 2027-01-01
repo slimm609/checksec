@@ -1,8 +1,11 @@
 package checksec
 
 import (
+	"bytes"
 	"debug/elf"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -35,6 +38,30 @@ func TestCanary_FixtureNoCanary(t *testing.T) {
 	}
 	if res.Status != StatusBad {
 		t.Errorf("Status = %q, want %q", res.Status, StatusBad)
+	}
+}
+
+func TestCanary_FixtureNonPIEWithoutSections(t *testing.T) {
+	// "none" is a non-PIE executable, so the addresses in its dynamic section are
+	// not file offsets. Rename one of its imports to __stack_chk_fail and drop the
+	// section headers, like sstrip or strip --strip-section-headers do, so that
+	// only the dynamic segment is left to find the symbol.
+	data, err := os.ReadFile(requireFixture(t, "none"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	data = bytes.Replace(data, []byte("__libc_start_main\x00"), []byte("__stack_chk_fail\x00\x00"), 1)
+	clear(data[0x28:0x30]) // e_shoff
+	clear(data[0x3a:0x40]) // e_shentsize, e_shnum, e_shstrndx
+	path := filepath.Join(t.TempDir(), "nosections")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	ef, raw := openELF(t, path)
+
+	res := Canary(ef, raw)
+	if res.Value != "Canary Found" {
+		t.Errorf("Value = %q, want %q", res.Value, "Canary Found")
 	}
 }
 
@@ -116,6 +143,36 @@ func TestFunctionsFromSymbolTable_Fixture(t *testing.T) {
 	}
 	if len(funcs) == 0 {
 		t.Error("expected at least one function symbol from dso.so")
+	}
+}
+
+func TestFunctionsFromSymbolTable_MatchesDynsym(t *testing.T) {
+	// The walk through the dynamic segment must find the same functions as
+	// .dynsym, for PIEs and shared objects as well as for non-PIE executables.
+	for _, name := range []string{"all", "dso.so", "none", "zdump-x86"} {
+		t.Run(name, func(t *testing.T) {
+			ef, raw := openELF(t, requireFixture(t, name))
+			syms, err := ef.DynamicSymbols()
+			if err != nil {
+				t.Fatalf("DynamicSymbols() error = %v", err)
+			}
+			var want, got []string
+			for _, s := range syms {
+				if elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+					want = append(want, s.Name)
+				}
+			}
+			funcs, err := FunctionsFromSymbolTable(raw)
+			if err != nil {
+				t.Fatalf("FunctionsFromSymbolTable() error = %v", err)
+			}
+			for _, f := range funcs {
+				got = append(got, f.Name)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
 	}
 }
 
